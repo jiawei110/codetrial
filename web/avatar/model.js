@@ -117,7 +117,7 @@ export async function modelBytes(model, cache, deadline, cancel) {
     expectedBytes <= 0 ||
     expectedBytes > MODEL_MAX_BYTES
   )
-    throw new Error(`${url} has an invalid pinned size`);
+    throw new DownloadError("size", `${url} has an invalid pinned size`);
 
   // The whole read is inside the catch, not just the open. `match` and the body
   // read reject on a storage backend that went away mid-session, and `delete`
@@ -173,6 +173,15 @@ export async function modelBytes(model, cache, deadline, cancel) {
   return bytes;
 }
 
+/// A refusal this module raised itself. `kind` says what was wrong with the
+/// download (`unreachable`, `size` or `digest`) and decides no retry.
+class DownloadError extends Error {
+  constructor(kind, message, options) {
+    super(message, options);
+    this.kind = kind;
+  }
+}
+
 /// A failure a second attempt could answer differently, and the only kind
 /// the loader repeats. There are exactly two: the transport dropped the
 /// request, and the bytes that arrived were not the model. Everything else this
@@ -181,7 +190,7 @@ export async function modelBytes(model, cache, deadline, cancel) {
 /// A class rather than a flag on the error, because a flag is a property
 /// anything that touched the error on the way here could have set, and the
 /// question being asked is whether this module raised it.
-class Transient extends Error {}
+class Transient extends DownloadError {}
 
 /// A fresh Start-time load may recover a dropped or expired prefetch.
 /// Short bodies and digest mismatches use the ordinary per-load retry.
@@ -190,6 +199,12 @@ class TransportFailure extends Transient {}
 /// Whether a prefetch that failed with `error` may be loaded again at Start.
 export function canRecover(error) {
   return error instanceof TransportFailure;
+}
+
+/// What to report for a failed `modelBytes`, or null for an error it did not
+/// raise about the download.
+export function failureKind(error) {
+  return error instanceof DownloadError ? error.kind : null;
 }
 
 /// One retry and only one. A mismatch has already discarded what it had and a
@@ -241,19 +256,24 @@ async function download(
     // and is refused again on the second attempt. An expired deadline lands
     // here too, and `downloadWithRetry` tells it apart by asking the
     // signal rather than by reading a name the browsers spell differently.
-    throw new TransportFailure(`${url} could not be fetched`, { cause });
+    throw new TransportFailure("unreachable", `${url} could not be fetched`, {
+      cause,
+    });
   }
   // Released for the same reason the declared length below is: an error page
   // has a body too, and it is already arriving. Throwing straight past it
   // leaves the connection open behind a load that has already failed.
   if (!response.ok) {
     void release(response.body);
-    throw new Error(`${url} answered ${response.status}`);
+    throw new DownloadError(
+      "unreachable",
+      `${url} answered ${response.status}`,
+    );
   }
 
   const bytes = await capped(url, response, expectedBytes);
   if ((await sha256Hex(bytes)) !== sha256) {
-    throw new Transient(`${url} did not match its pinned SHA-256`);
+    throw new Transient("digest", `${url} did not match its pinned SHA-256`);
   }
   return bytes;
 }
@@ -275,13 +295,15 @@ function checkDeclaredBytes(url, response, expectedBytes) {
   if (!/^\d+$/.test(declared.trim())) {
     // Truncated because the value is the origin's, unbounded, and about to be
     // interpolated into a string somebody may one day put somewhere else.
-    throw new Error(
+    throw new DownloadError(
+      "size",
       `${url} declared an unreadable Content-Length: ${declared.slice(0, 64)}`,
     );
   }
   const length = Number(declared);
   if (length > expectedBytes) {
-    throw new Error(
+    throw new DownloadError(
+      "size",
       `${url} declared ${length} bytes, over the ${expectedBytes} byte ceiling`,
     );
   }
@@ -311,7 +333,10 @@ async function capped(url, response, expectedBytes) {
     throw refusal;
   }
   if (!response.body)
-    throw new Error(`${url} answered ${response.status} with no body`);
+    throw new DownloadError(
+      "unreachable",
+      `${url} answered ${response.status} with no body`,
+    );
   const bytes = new Uint8Array(expectedBytes);
   const reader = response.body.getReader();
   let total = 0;
@@ -321,7 +346,8 @@ async function capped(url, response, expectedBytes) {
       if (done) break;
       const needed = total + value.byteLength;
       if (needed > expectedBytes) {
-        throw new Error(
+        throw new DownloadError(
+          "size",
           `${url} sent more than the ${expectedBytes} byte ceiling`,
         );
       }
@@ -340,6 +366,7 @@ async function capped(url, response, expectedBytes) {
 
   if (total !== expectedBytes)
     throw new Transient(
+      "size",
       `${url} sent ${total} bytes, expected ${expectedBytes}`,
     );
   return bytes.buffer;
@@ -356,6 +383,7 @@ async function readChunk(url, reader) {
     return await reader.read();
   } catch (cause) {
     throw new TransportFailure(
+      "unreachable",
       `${url} stopped sending partway through the body`,
       {
         cause,
