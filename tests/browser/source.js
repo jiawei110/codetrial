@@ -30,6 +30,7 @@ import {
   parseCompilerResults,
   MAX_QUAD_TREE_NODES,
 } from "../../web/compiler-explorer.js";
+import { modelBytes } from "../../web/avatar/model.js";
 import { cutText } from "../../web/lib.js";
 import {
   EMPTY_ERROR,
@@ -451,6 +452,35 @@ export function failFetchWith(handler) {
   return () => {
     globalThis.fetch = previous;
   };
+}
+
+/// Wraps the fetch swap around one call, so a failing assertion cannot leak a
+/// stub into the next test.
+export async function withFetch(handler, body) {
+  const restore = failFetchWith(handler);
+  try {
+    return await body();
+  } finally {
+    restore();
+  }
+}
+
+export const AVATAR_PIN = {
+  url: "https://fixture.invalid/model.vrm",
+  sha256: "0".repeat(64),
+  bytes: 11,
+};
+
+/// The error the real avatar loader raises for `respond`. The classes that
+/// decide whether Start recovers are private to model.js, so a test gets one
+/// by failing a download.
+export function avatarDownloadFailure(respond, deadline) {
+  return withFetch(respond, () =>
+    modelBytes(AVATAR_PIN, null, deadline).then(
+      () => assert.fail("the download must fail"),
+      (error) => error,
+    ),
+  );
 }
 
 /// What a stubbed fetch answers: a response that is `ok` or not and whose
